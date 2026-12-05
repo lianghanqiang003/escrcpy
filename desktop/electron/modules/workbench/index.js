@@ -1,12 +1,14 @@
 import { execFile, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
 import { promisify } from 'node:util'
-import { app, ipcMain } from 'electron'
+import { app, clipboard, ipcMain } from 'electron'
 import { getAdb } from '$electron/configs/which/index.js'
 import { extraResolve, getExtraPlatformDirs } from '$electron/process/resources.js'
-import { encodeKey, encodeText, encodeTouch, VideoPacketReader } from './protocol.js'
+import { DeviceMessageReader, encodeClipboard, encodeKey, encodeText, encodeTouch, VideoPacketReader } from './protocol.js'
+import { createClipboardSync } from './clipboard-sync.js'
 import { getVideoOptions } from './video-options.js'
 
 const run = promisify(execFile)
@@ -18,6 +20,80 @@ export default {
     const sessions = new Map()
     const owners = new Set()
     let versionPromise
+    let clipboardWatcher
+    let watcherReady = false
+    let lastWatcherAttempt = 0
+    const clipboardSync = createClipboardSync({
+      readText: () => clipboard.readText(),
+      writeText: text => clipboard.writeText(text),
+      sendText(ownerId, deviceId, text, sequence) {
+        const session = sessions.get(`${ownerId}:${deviceId}`)
+        if (!session?.clipboardSync || !session.control?.writable || session.control.connecting || session.closed)
+          return false
+        session.control.write(encodeClipboard(text, { sequence }))
+        return true
+      },
+      onError(ownerId) {
+        const session = [...sessions.values()].find(item => item.owner.id === ownerId && !item.owner.isDestroyed())
+        session?.owner.send('workbench:clipboard-error')
+      },
+    })
+    function stopClipboardWatcher() {
+      const child = clipboardWatcher
+      clipboardWatcher = null
+      watcherReady = false
+      lastWatcherAttempt = 0
+      child?.kill()
+    }
+
+    function updateClipboardWatcher() {
+      if (!clipboardSync.enabled()) {
+        stopClipboardWatcher()
+        return
+      }
+      if (process.platform !== 'darwin' || clipboardWatcher || Date.now() - lastWatcherAttempt < 5000)
+        return
+      lastWatcherAttempt = Date.now()
+      const binary = path.resolve(getExtraPlatformDirs().scrcpy, '../clipboard/clipboard-watch')
+      if (!existsSync(binary))
+        return
+      clipboardSync.resetVersion()
+      let buffer = ''
+      const child = spawn(binary, [], { stdio: ['ignore', 'pipe', 'ignore'] })
+      clipboardWatcher = child
+      child.stdout.on('data', (data) => {
+        if (clipboardWatcher !== child)
+          return
+        buffer += String(data)
+        const lines = buffer.split('\n')
+        buffer = lines.pop()
+        if (buffer.length > 128) {
+          stopClipboardWatcher()
+          return
+        }
+        for (const line of lines) {
+          if (/^\d{1,15}$/.test(line) && Number.isSafeInteger(Number(line))) {
+            watcherReady = true
+            clipboardSync.poll(Number(line))
+          }
+        }
+      })
+      const stopped = () => {
+        if (clipboardWatcher === child) {
+          clipboardWatcher = null
+          watcherReady = false
+        }
+      }
+      child.on('error', stopped)
+      child.on('exit', stopped)
+    }
+
+    const clipboardTimer = setInterval(() => {
+      updateClipboardWatcher()
+      if (!watcherReady)
+        clipboardSync.poll()
+    }, 400)
+    clipboardTimer.unref()
 
     async function adb(deviceId, args) {
       const binary = getAdb()
@@ -36,6 +112,7 @@ export default {
         return
       send(session, { type: 'stopped', message: reason })
       session.closed = true
+      clipboardSync.forget(session.owner.id, session.deviceId)
       if (sessions.get(session.key) === session)
         sessions.delete(session.key)
       session.video?.destroy()
@@ -49,6 +126,8 @@ export default {
     }
 
     function stopOwner(ownerId) {
+      clipboardSync.remove(ownerId)
+      updateClipboardWatcher()
       for (const session of sessions.values()) {
         if (session.owner.id === ownerId)
           stop(session)
@@ -145,7 +224,7 @@ export default {
       const { maxSize, fps, bitRate } = getVideoOptions(options)
       const scid = randomBytes(4).readUInt32BE() & 0x7FFFFFFF
       const id = scid.toString(16).padStart(8, '0')
-      const session = { key, id, deviceId, owner, requestId: String(options.requestId || '').slice(0, 128), pending: new Set(), sequence: 0, waitKey: true, log: '', size: {} }
+      const session = { key, id, deviceId, owner, clipboardSync: options.clipboardSync === true, requestId: String(options.requestId || '').slice(0, 128), pending: new Set(), sequence: 0, waitKey: true, log: '', size: {} }
       sessions.set(key, session)
       try {
         if (!versionPromise) {
@@ -176,7 +255,7 @@ export default {
           `max_size=${maxSize}`, `max_fps=${fps}`, `video_bit_rate=${bitRate}`, 'video_codec=h264',
           'tunnel_forward=true', 'send_device_meta=true', 'send_stream_meta=true',
           'send_frame_meta=true', 'send_dummy_byte=true', 'video_codec_options=i-frame-interval=1',
-          'cleanup=true', 'clipboard_autosync=false', 'power_on=true', 'stay_awake=true',
+          'cleanup=true', `clipboard_autosync=${session.clipboardSync}`, 'power_on=true', 'stay_awake=true',
         ]
         if (session.closed)
           return { sessionId: id }
@@ -200,7 +279,28 @@ export default {
         }
         session.control = net.createConnection({ host: '127.0.0.1', port: session.port })
         session.control.setNoDelay(true)
-        session.control.on('data', () => {})
+        const deviceMessages = new DeviceMessageReader((message) => {
+          if (session.closed || !session.clipboardSync)
+            return
+          if (message.type === 'clipboard')
+            clipboardSync.receive(owner.id, deviceId, message.text)
+          else if (message.type === 'clipboard-ack')
+            clipboardSync.acknowledge(owner.id, deviceId, message.sequence)
+        })
+        session.control.once('connect', () => {
+          if (!session.closed)
+            clipboardSync.connected(owner.id, deviceId)
+        })
+        session.control.on('data', (data) => {
+          try {
+            deviceMessages.push(data)
+          }
+          catch {
+            // A malformed control message must not corrupt video or expose text.
+            send(session, { type: 'error', message: 'Device control stream disconnected' })
+            stop(session)
+          }
+        })
         session.control.on('error', error => send(session, { type: 'error', message: error.message }))
         const reader = new VideoPacketReader(packet => publish(session, packet))
         session.reader = reader
@@ -235,6 +335,12 @@ export default {
     }
 
     ipcMain.handle('workbench:start', (event, options) => start(event.sender, options))
+    ipcMain.handle('workbench:clipboard-policy', (event, policy) => {
+      bindOwner(event.sender)
+      clipboardSync.set(event.sender.id, policy)
+      updateClipboardWatcher()
+      return true
+    })
     ipcMain.handle('workbench:stop', (event, deviceId, sessionId) => {
       const session = sessions.get(`${event.sender.id}:${deviceId}`)
       if (sessionId && session?.id === sessionId)
@@ -282,6 +388,9 @@ export default {
       return count
     })
     const cleanup = () => {
+      clearInterval(clipboardTimer)
+      stopClipboardWatcher()
+      clipboardSync.close()
       for (const session of sessions.values())
         stop(session)
     }
@@ -289,7 +398,7 @@ export default {
     return () => {
       cleanup()
       app.removeListener('before-quit', cleanup)
-      for (const channel of ['start', 'stop', 'input']) ipcMain.removeHandler(`workbench:${channel}`)
+      for (const channel of ['start', 'stop', 'input', 'clipboard-policy']) ipcMain.removeHandler(`workbench:${channel}`)
       ipcMain.removeAllListeners('workbench:ack')
     }
   },

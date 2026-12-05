@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 // These protocol checks intentionally run without an Electron or Vitest runtime.
 // eslint-disable-next-line test/no-import-node-test
 import test from 'node:test'
-import { encodeKey, encodeText, encodeTouch, VideoPacketReader } from './protocol.js'
+import { DeviceMessageReader, encodeClipboard, encodeKey, encodeText, encodeTouch, VideoPacketReader } from './protocol.js'
 
 function metadata() {
   const data = Buffer.alloc(68)
@@ -154,4 +154,46 @@ test('editing keys preserve modifier state in both down and up packets', () => {
   }
   assert.throws(() => encodeKey(29, 0, 128))
   assert.throws(() => encodeKey(67, 0, -1))
+})
+
+test('device clipboard frames survive UTF-8 fragmentation, ACKs and unrelated UHID packets', () => {
+  const text = '双向剪贴板🙂\nhttps://t.vip.com/test?a=1&b=2'
+  const bytes = Buffer.from(text)
+  const header = Buffer.alloc(5)
+  header.writeUInt32BE(bytes.length, 1)
+  const ack = Buffer.alloc(9)
+  ack[0] = 1
+  ack.writeBigUInt64BE(1234567890123456789n, 1)
+  const uhid = Buffer.from([2, 0, 1, 0, 3, 10, 11, 12])
+  const messages = []
+  const reader = new DeviceMessageReader(message => messages.push(message))
+  const stream = Buffer.concat([header, bytes, uhid, ack, header, bytes])
+  for (const byte of stream) reader.push(Buffer.from([byte]))
+  assert.deepEqual(messages, [{ type: 'clipboard', text }, { type: 'clipboard-ack', sequence: 1234567890123456789n }, { type: 'clipboard', text }])
+  assert.equal(reader.buffer.length, 0)
+})
+
+test('malformed device messages are rejected before allocating their declared body', () => {
+  const reader = new DeviceMessageReader(() => assert.fail('Invalid message was delivered'))
+  const packet = Buffer.alloc(5)
+  packet.writeUInt32BE(1 << 18, 1)
+  assert.throws(() => reader.push(packet), /length/)
+  assert.equal(reader.buffer.length, 5)
+  assert.throws(() => new DeviceMessageReader(() => {}).push(Buffer.from([42])), /Unsupported/)
+})
+
+test('clipboard synchronization writes without pasting and keeps 64-bit ACK sequences', () => {
+  const text = '只复制，不自动粘贴🙂'
+  const sequence = 0xFEDCBA9876543210n
+  const packet = encodeClipboard(text, { sequence })
+  assert.equal(packet[0], 9)
+  assert.equal(packet.readBigUInt64BE(1), sequence)
+  assert.equal(packet[9], 0)
+  assert.equal(packet.readUInt32BE(10), Buffer.byteLength(text))
+  assert.equal(packet.subarray(14).toString(), text)
+  assert.equal(encodeClipboard('')[9], 0)
+  assert.equal(encodeClipboard('explicit paste', { paste: true })[9], 1)
+  assert.throws(() => encodeClipboard('中'.repeat(22000)), /64 KiB/)
+  assert.throws(() => encodeClipboard('text', { sequence: -1n }), /sequence/)
+  assert.equal(encodeKey(31, 0, 4096).readUInt32BE(2), 31)
 })

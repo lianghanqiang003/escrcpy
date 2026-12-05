@@ -48,6 +48,8 @@ export function createKeyboardInput(send) {
       let input
       if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'a')
         input = { type: 'key', keyCode: 29, metaState: 4096 }
+      else if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'c')
+        input = { type: 'key', keyCode: 31, metaState: 4096 }
       else if (!event.metaKey && !event.ctrlKey && !event.altKey && keys[event.key])
         input = { type: 'key', keyCode: keys[event.key], metaState: event.shiftKey ? 1 : 0 }
       if (input) {

@@ -23,6 +23,12 @@
         <button class="control-mode" :class="{ enabled: broadcast }" :disabled="!interactive || devices.length < 2 || automationLocks.active" @click="broadcast = !broadcast">
           <span>{{ $t('workbench.sync') }}</span><span class="toggle"><i /></span>
         </button>
+        <button class="control-mode" :class="{ enabled: clipboardSync }" role="switch" :aria-checked="clipboardSync" :title="$t('workbench.clipboardHint')" @click="clipboardSync = !clipboardSync">
+          <span>{{ $t('workbench.clipboardSync') }}</span><span class="toggle"><i /></span>
+        </button>
+        <p v-if="clipboardSync">
+          {{ $t(!clipboardPolicy.enabled ? 'workbench.clipboardPaused' : broadcast && interactive ? 'workbench.clipboardGroup' : 'workbench.clipboardActive') }}
+        </p>
         <p>{{ $t(broadcast && interactive ? 'workbench.syncHint' : 'workbench.controlHint') }}</p>
       </div>
       <div class="local-badge">
@@ -94,7 +100,7 @@
             </button>
           </header>
           <div class="phone-screen">
-            <DeviceScreen :device-id="device.id" :max-size="maxSize" :fps="maxFps" :interactive="interactive && !automationLocks.deviceIds.includes(device.id) && (!broadcast || selectedId === device.id)" @select="selectDevice(device.id)" @status="updateMetrics(device.id, $event)" @input="control(device.id, $event)" />
+            <DeviceScreen :device-id="device.id" :max-size="maxSize" :fps="maxFps" :clipboard-sync="clipboardSync" :interactive="interactive && !automationLocks.deviceIds.includes(device.id) && (!broadcast || selectedId === device.id)" @select="selectDevice(device.id)" @status="updateMetrics(device.id, $event)" @input="control(device.id, $event)" />
           </div>
           <div class="phone-navigation">
             <button :disabled="!interactive || automationLocks.deviceIds.includes(device.id)" :title="$t('workbench.back')" @click="key(device.id, 4)">
@@ -131,6 +137,7 @@ import DeviceScreen from './components/device-screen/index.vue'
 import ScriptPanel from './components/script-panel/index.vue'
 import { getScreenLayout, orderDevices, selectOnlineDevices } from './helpers.js'
 import { keyboardTargets } from './keyboard.js'
+import { getClipboardPolicy } from './clipboard.js'
 
 const router = useRouter()
 const store = useDeviceStore()
@@ -146,12 +153,15 @@ const gridSize = useElementSize(gridElement)
 const tileWidth = useLocalStorage('escrcpy-workbench-tile-width', 180)
 const layoutColumns = useLocalStorage('escrcpy-workbench-columns', 0)
 const maxSize = useLocalStorage('escrcpy-workbench-video-max-size', 1920)
+const clipboardSync = useLocalStorage('escrcpy-workbench-clipboard-sync', false)
+const pageActive = ref(false)
 const interactive = ref(false)
 const broadcast = ref(false)
 const scriptsOpen = ref(false)
 const automationLocks = ref({ active: false, deviceIds: [] })
 const refreshing = ref(false)
 const maxFps = computed(() => getVideoOptions({ maxSize: maxSize.value }).fps)
+const clipboardPolicy = computed(() => getClipboardPolicy({ enabled: clipboardSync.value, active: pageActive.value, selectedId: selectedId.value, deviceIds: devices.value.map(device => device.id), lockedIds: automationLocks.value.deviceIds, broadcast: broadcast.value && interactive.value }))
 const liveCount = computed(() => devices.value.filter(device => metrics[device.id]?.status === 'live').length)
 const screenLayout = computed(() => getScreenLayout({
   count: devices.value.length,
@@ -165,6 +175,7 @@ const screenLayout = computed(() => getScreenLayout({
 const gestures = new Map()
 let interval
 let active = false
+let lastClipboardError = 0
 
 const identity = device => device.serialNo || device.id
 const label = device => device.remark || device.name || device.model || window.t('common.unknownDevice')
@@ -291,16 +302,31 @@ function fullscreen() {
     document.querySelector('.workbench').requestFullscreen()
 }
 
+function clipboardError() {
+  if (active && clipboardSync.value && Date.now() - lastClipboardError > 5000) {
+    lastClipboardError = Date.now()
+    ElMessage.warning(window.t('workbench.clipboardError'))
+  }
+}
+
+watch(clipboardPolicy, (policy) => {
+  ipc.invoke('workbench:clipboard-policy', policy).catch(clipboardError)
+}, { flush: 'sync' })
+
 function begin() {
   if (active)
     return
   active = true
+  pageActive.value = true
+  ipc.on('workbench:clipboard-error', clipboardError)
   refresh()
   interval = setInterval(refresh, 5000)
 }
 
 function end() {
   active = false
+  pageActive.value = false
+  ipc.removeListener('workbench:clipboard-error', clipboardError)
   clearInterval(interval)
   interactive.value = false
   broadcast.value = false

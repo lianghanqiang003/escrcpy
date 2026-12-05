@@ -41,6 +41,7 @@ const props = defineProps({
   deviceId: { type: String, required: true },
   maxSize: { type: Number, default: 1920 },
   fps: { type: Number, default: 60 },
+  clipboardSync: Boolean,
   interactive: Boolean,
 })
 const emit = defineEmits(['status', 'input', 'select'])
@@ -195,7 +196,7 @@ async function restart() {
     setStatus('connecting')
     const deviceId = props.deviceId
     startedDeviceId = deviceId
-    const result = await ipc.invoke('workbench:start', { deviceId, requestId, maxSize: props.maxSize, fps: props.fps })
+    const result = await ipc.invoke('workbench:start', { deviceId, requestId, maxSize: props.maxSize, fps: props.fps, clipboardSync: props.clipboardSync })
     if (!active || currentGeneration !== generation) {
       await ipc.invoke('workbench:stop', deviceId, result.sessionId)
       return
@@ -296,7 +297,7 @@ function end() {
   presenter.close()
 }
 
-watch(() => [props.deviceId, props.maxSize, props.fps], () => {
+watch(() => [props.deviceId, props.maxSize, props.fps, props.clipboardSync], () => {
   if (active)
     restart()
 })

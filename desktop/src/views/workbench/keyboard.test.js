@@ -68,10 +68,25 @@ test('editing keys and select-all are mapped; app shortcuts and IME keys are lef
   keyboard.keydown({ ...event, key: 'a', metaKey: true })
   keyboard.keydown({ ...event, key: 'ArrowRight', shiftKey: true })
   assert.deepEqual(sent.map(input => [input.keyCode, input.metaState]), [[67, 0], [112, 0], [21, 0], [66, 0], [29, 4096], [22, 1]])
-  for (const details of [{ key: 'v', metaKey: true }, { key: 'q', metaKey: true }, { key: 'c', ctrlKey: true }, { key: 'Enter', keyCode: 229 }, { key: 'Dead' }])
+  for (const details of [{ key: 'v', metaKey: true }, { key: 'q', metaKey: true }, { key: 'Enter', keyCode: 229 }, { key: 'Dead' }])
     keyboard.keydown({ ...event, ...details })
   assert.equal(sent.length, 6)
   assert.equal(prevented, 6)
+})
+
+test('copy shortcuts reach Android instead of copying the hidden keyboard field', () => {
+  const sent = []
+  const keyboard = createKeyboardInput(input => sent.push(input))
+  let prevented = 0
+  const event = { preventDefault() {
+    prevented++
+  } }
+  keyboard.keydown({ ...event, key: 'c', metaKey: true })
+  keyboard.keydown({ ...event, key: 'C', ctrlKey: true, shiftKey: true })
+  assert.deepEqual(sent, [{ type: 'key', keyCode: 31, metaState: 4096 }, { type: 'key', keyCode: 31, metaState: 4096 }])
+  assert.equal(prevented, 2)
+  keyboard.keydown({ ...event, key: 'c', metaKey: true, altKey: true })
+  assert.equal(sent.length, 2)
 })
 
 test('keyboard targets obey view-only, primary selection, script locks and device removal', () => {

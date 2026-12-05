@@ -51,6 +51,71 @@ export class VideoPacketReader {
   }
 }
 
+// The control socket carries device messages, independently of video framing.
+// scrcpy 4.1 DeviceMessageWriter: clipboard, clipboard ACK and UHID output.
+export class DeviceMessageReader {
+  buffer = Buffer.alloc(0)
+
+  constructor(onMessage) {
+    this.onMessage = onMessage
+  }
+
+  push(chunk) {
+    this.buffer = Buffer.concat([this.buffer, chunk])
+    while (this.buffer.length) {
+      const type = this.buffer[0]
+      let length
+      let message
+      if (type === 0) {
+        if (this.buffer.length < 5)
+          return
+        const size = this.buffer.readUInt32BE(1)
+        if (size > (1 << 18) - 5)
+          throw new Error('Invalid clipboard message length')
+        length = 5 + size
+        if (this.buffer.length < length)
+          return
+        message = { type: 'clipboard', text: this.buffer.subarray(5, length).toString('utf8') }
+      }
+      else if (type === 1) {
+        length = 9
+        if (this.buffer.length < length)
+          return
+        message = { type: 'clipboard-ack', sequence: this.buffer.readBigUInt64BE(1) }
+      }
+      else if (type === 2) {
+        if (this.buffer.length < 5)
+          return
+        length = 5 + this.buffer.readUInt16BE(3)
+        if (this.buffer.length < length)
+          return
+        // Workbench does not use UHID, but must consume it without losing framing.
+      }
+      else {
+        throw new Error('Unsupported device control message')
+      }
+      this.buffer = this.buffer.subarray(length)
+      if (message)
+        this.onMessage(message)
+    }
+  }
+}
+
+export function encodeClipboard(text, { paste = false, sequence = 0n } = {}) {
+  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > 65536)
+    throw new Error('Clipboard text exceeds the 64 KiB limit')
+  if (typeof sequence !== 'bigint' || sequence < 0n || sequence > 0xFFFFFFFFFFFFFFFFn)
+    throw new Error('Invalid clipboard sequence')
+  const bytes = Buffer.from(text, 'utf8')
+  const packet = Buffer.alloc(14 + bytes.length)
+  packet[0] = 9
+  packet.writeBigUInt64BE(sequence, 1)
+  packet[9] = paste ? 1 : 0
+  packet.writeUInt32BE(bytes.length, 10)
+  bytes.copy(packet, 14)
+  return packet
+}
+
 export function encodeTouch(input, size) {
   if (![0, 1, 2, 3].includes(input.action))
     throw new Error('Invalid touch action')
@@ -77,7 +142,7 @@ export function encodeTouch(input, size) {
 }
 
 export function encodeKey(keyCode, action, metaState = 0) {
-  if (![3, 4, 19, 20, 21, 22, 24, 25, 29, 61, 66, 67, 92, 93, 111, 112, 122, 123, 187, 224].includes(keyCode) || ![0, 1].includes(action)
+  if (![3, 4, 19, 20, 21, 22, 24, 25, 29, 31, 61, 66, 67, 92, 93, 111, 112, 122, 123, 187, 224].includes(keyCode) || ![0, 1].includes(action)
     || ![0, 1, 4096, 4097].includes(metaState)) {
     throw new Error('Unsupported control key')
   }
@@ -96,11 +161,11 @@ export function encodeText(text, paste = false) {
   // Printable ASCII uses direct key injection, so fast typing never races
   // successive clipboard replacements. IME commits/paste use UTF-8 clipboard.
   const direct = !paste && /^[\x20-\x7E]{1,300}$/.test(text)
-  const packet = Buffer.alloc((direct ? 5 : 14) + bytes.length)
-  packet[0] = direct ? 1 : 9
   if (!direct)
-    packet[9] = 1 // sequence 0: no clipboard ACK requested; paste into editor
-  packet.writeUInt32BE(bytes.length, direct ? 1 : 10)
-  bytes.copy(packet, direct ? 5 : 14)
+    return encodeClipboard(text, { paste: true })
+  const packet = Buffer.alloc(5 + bytes.length)
+  packet[0] = 1
+  packet.writeUInt32BE(bytes.length, 1)
+  bytes.copy(packet, 5)
   return packet
 }
